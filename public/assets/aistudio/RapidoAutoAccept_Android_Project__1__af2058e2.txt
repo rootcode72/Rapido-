@@ -1,0 +1,545 @@
+// ==========================================
+// FILE: app/src/main/java/com/rapido/autoaccept/WakeLockManager.kt
+// ==========================================
+
+package com.rapido.autoaccept
+
+import android.app.KeyguardManager
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.PowerManager
+import android.util.Log
+import android.view.WindowManager
+
+/**
+ * WakeLockManager: Solves Android Sleep Mode & Screen-Off Lock issues
+ * Ensures that when Rapido sends an order while the phone is locked or screen is off:
+ * 1. CPU instantly wakes up from Doze mode
+ * 2. Physical display turns ON with full brightness
+ * 3. Lock Screen / Keyguard is dismissed
+ * 4. Rapido's yellow Accept button becomes clickable
+ */
+object WakeLockManager {
+    private const val TAG = "WakeLockManager"
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    /**
+     * Wakes up the screen immediately from sleep / black screen mode
+     */
+    fun wakeUpScreen(context: Context, durationMs: Long = 12000) {
+        try {
+            val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+            
+            // Release any existing lock
+            releaseWakeLock()
+
+            // Acquire Full WakeLock with ACQUIRE_CAUSES_WAKEUP flag
+            val flags = PowerManager.FULL_WAKE_LOCK or
+                        PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                        PowerManager.ON_AFTER_RELEASE
+
+            wakeLock = powerManager.newWakeLock(flags, "RapidoAutoAccept:ScreenWakeAccept").apply {
+                setReferenceCounted(false)
+                acquire(durationMs)
+            }
+
+            Log.d(TAG, "Screen powered ON from sleep mode successfully for $durationMs ms")
+
+            // Dismiss Keyguard / Lock Screen
+            val keyguardManager = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                keyguardManager.requestDismissKeyguard(null, object : KeyguardManager.KeyguardDismissCallback() {
+                    override fun onDismissSucceeded() {
+                        Log.d(TAG, "Keyguard dismissed successfully - Ready to tap Accept")
+                    }
+                })
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to wake up screen from sleep mode", e)
+        }
+    }
+
+    /**
+     * Keep screen awake permanently while captain is online on bike
+     */
+    fun acquireCpuKeepAwake(context: Context) {
+        try {
+            val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+            val partialLock = powerManager.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "RapidoAutoAccept:BackgroundKeepAwake"
+            )
+            partialLock.acquire()
+            Log.d(TAG, "CPU KeepAwake acquired - Android will not put assistant to sleep")
+        } catch (e: Exception) {
+            Log.e(TAG, "Error acquiring partial wake lock", e)
+        }
+    }
+
+    fun releaseWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+                wakeLock = null
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error releasing wakelock", e)
+        }
+    }
+}
+
+
+// ==========================================
+// FILE: app/src/main/java/com/rapido/autoaccept/RapidoAutoAcceptService.kt
+// ==========================================
+
+package com.rapido.autoaccept
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.content.Context
+import android.graphics.Path
+import android.graphics.Rect
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.util.Log
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import java.util.regex.Pattern
+
+/**
+ * Rapido Captain Auto-Accept Assistant Accessibility Service
+ * Handles Screen-Off, Lock Screen, and Active Phone states
+ * Target Package: com.rapido.rider (Rapido Captain App)
+ */
+class RapidoAutoAcceptService : AccessibilityService() {
+
+    companion object {
+        private const val TAG = "RapidoAutoAccept"
+        private const val RAPIDO_PACKAGE = "com.rapido.rider"
+        var isServiceRunning = true
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var lastAcceptedTimestamp = 0L
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        Log.d(TAG, "Accessibility Service Connected & Ready for Orders")
+        // Acquire background keep awake so service is never killed by Android Doze
+        WakeLockManager.acquireCpuKeepAwake(this)
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (!isServiceRunning || event == null) return
+
+        val packageName = event.packageName?.toString() ?: return
+        if (packageName != RAPIDO_PACKAGE) return
+
+        // 1. SLEEP MODE CHECK: If screen is off, immediately wake up phone!
+        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+        if (!powerManager.isInteractive) {
+            Log.d(TAG, "Phone is in SLEEP MODE! Waking up screen immediately for incoming order...")
+            WakeLockManager.wakeUpScreen(this, 15000)
+        }
+
+        // 2. Scan the active window node tree
+        val rootNode = rootInActiveWindow ?: return
+
+        try {
+            inspectAndProcessRidePopup(rootNode)
+        } finally {
+            rootNode.recycle()
+        }
+    }
+
+    private fun inspectAndProcessRidePopup(root: AccessibilityNodeInfo) {
+        // Debounce: prevent duplicate taps on the same order within 2 seconds
+        val now = System.currentTimeMillis()
+        if (now - lastAcceptedTimestamp < 2000) return
+
+        // 1. Locate the Yellow Accept Button
+        val acceptNodes = root.findAccessibilityNodeInfosByText("Accept")
+        if (acceptNodes.isEmpty()) return
+
+        val acceptButtonNode = acceptNodes[0]
+
+        // 2. Read preferences from SharedPreferences
+        val prefs = FilterPreferences(this)
+        val minFare = prefs.getMinFare() // e.g. 40 rupees
+        val maxPickupKm = prefs.getMaxPickupKm() // e.g. 1.0 km
+        val allowShare = prefs.getAllowShareRide() // toggle
+
+        // 3. Extract screen text to parse Fare, Pickup distance, and Share indicator
+        val screenTextList = mutableListOf<String>()
+        collectAllText(root, screenTextList)
+        val fullContent = screenTextList.joinToString(" ")
+
+        // Check if order is a Share ride
+        val isShareRide = fullContent.contains("Share", ignoreCase = true) ||
+                          fullContent.contains("Pool", ignoreCase = true)
+
+        if (isShareRide && !allowShare) {
+            Log.d(TAG, "Order is Share ride, but Share filter is OFF. Ignored.")
+            return
+        }
+
+        // Parse Fare: e.g. ₹121, ₹40, ₹39
+        val fare = extractFare(screenTextList)
+        if (fare != null && fare < minFare) {
+            Log.d(TAG, "Fare ₹$fare is less than minimum threshold ₹$minFare. Ignored.")
+            return
+        }
+
+        // Parse Pickup Distance: e.g. 1.4 km, 0.8 km
+        val pickupDistance = extractPickupDistance(screenTextList)
+        if (pickupDistance != null && pickupDistance > maxPickupKm) {
+            Log.d(TAG, "Pickup $pickupDistance km exceeds maximum $maxPickupKm km. Ignored.")
+            return
+        }
+
+        // 4. All Filters Passed! Trigger Instant Auto-Accept Tap
+        val delayMs = prefs.getAutoAcceptDelayMs()
+        mainHandler.postDelayed({
+            // Ensure screen is active before tapping
+            WakeLockManager.wakeUpScreen(this, 8000)
+            performAcceptClick(acceptButtonNode)
+            lastAcceptedTimestamp = System.currentTimeMillis()
+            Log.d(TAG, "SUCCESS: Auto-accepted order! Fare: ₹$fare, Pickup: $pickupDistance km")
+        }, delayMs)
+    }
+
+    private fun performAcceptClick(node: AccessibilityNodeInfo) {
+        // Method A: Direct accessibility click on the yellow Accept button
+        if (node.isClickable) {
+            val clicked = node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            if (clicked) {
+                Log.d(TAG, "Clicked Accept button via ACTION_CLICK")
+                return
+            }
+        }
+
+        // Method B: Dispatch gesture tap at exact screen coordinates of the yellow Accept button
+        val bounds = Rect()
+        node.getBoundsInScreen(bounds)
+        val clickX = bounds.exactCenterX()
+        val clickY = bounds.exactCenterY()
+
+        val clickPath = Path().apply {
+            moveTo(clickX, clickY)
+        }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(clickPath, 0, 50))
+            .build()
+
+        dispatchGesture(gesture, null, null)
+        Log.d(TAG, "Clicked Accept button via dispatchGesture tap at ($clickX, $clickY)")
+    }
+
+    private fun extractFare(texts: List<String>): Int? {
+        val pattern = Pattern.compile("₹\\s*(\\d+)")
+        for (text in texts) {
+            val matcher = pattern.matcher(text)
+            if (matcher.find()) {
+                return matcher.group(1)?.toIntOrNull()
+            }
+        }
+        return null
+    }
+
+    private fun extractPickupDistance(texts: List<String>): Double? {
+        val pattern = Pattern.compile("(\\d+(?:\\.\\d+)?)\\s*km", Pattern.CASE_INSENSITIVE)
+        for (text in texts) {
+            val matcher = pattern.matcher(text)
+            if (matcher.find()) {
+                return matcher.group(1)?.toDoubleOrNull()
+            }
+        }
+        return null
+    }
+
+    private fun collectAllText(node: AccessibilityNodeInfo?, outList: MutableList<String>) {
+        if (node == null) return
+        node.text?.toString()?.takeIf { it.isNotBlank() }?.let { outList.add(it) }
+        node.contentDescription?.toString()?.takeIf { it.isNotBlank() }?.let { outList.add(it) }
+        for (i in 0 until node.childCount) {
+            collectAllText(node.getChild(i), outList)
+        }
+    }
+
+    override fun onInterrupt() {
+        Log.w(TAG, "Accessibility Service Interrupted")
+        WakeLockManager.releaseWakeLock()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        WakeLockManager.releaseWakeLock()
+    }
+}
+
+
+// ==========================================
+// FILE: app/src/main/java/com/rapido/autoaccept/FloatingOverlayService.kt
+// ==========================================
+
+package com.rapido.autoaccept
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.graphics.PixelFormat
+import android.os.Build
+import android.os.IBinder
+import android.view.*
+import android.widget.ImageView
+import android.widget.TextView
+import androidx.core.app.NotificationCompat
+
+class FloatingOverlayService : Service() {
+
+    private lateinit var windowManager: WindowManager
+    private var floatingView: View? = null
+    private var isRunning = true
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        startForegroundServiceNotification()
+        setupFloatingWidget()
+    }
+
+    private fun startForegroundServiceNotification() {
+        val channelId = "rapido_auto_accept_channel"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                channelId,
+                "Auto-Accept Floating Bubble",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            val manager = getSystemService(NotificationManager::class.java)
+            manager?.createNotificationChannel(channel)
+        }
+
+        val notification = NotificationCompat.Builder(this, channelId)
+            .setContentTitle("Rapido Captain Auto-Accept")
+            .setContentText("Monitoring screen & waking on incoming rides...")
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setOngoing(true)
+            .build()
+
+        startForeground(1001, notification)
+    }
+
+    private fun setupFloatingWidget() {
+        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        floatingView = LayoutInflater.from(this).inflate(R.layout.layout_floating_button, null)
+
+        val layoutType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+        // FLAG_KEEP_SCREEN_ON ensures phone screen never sleeps while captain is online on bike!
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            layoutType,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+            WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 100
+            y = 300
+        }
+
+        windowManager.addView(floatingView, params)
+
+        // Make button draggable across screen
+        val btnRoot = floatingView?.findViewById<View>(R.id.btn_floating_root)
+        val textStatus = floatingView?.findViewById<TextView>(R.id.tv_status)
+        val iconState = floatingView?.findViewById<ImageView>(R.id.iv_icon)
+
+        btnRoot?.setOnTouchListener(object : View.OnTouchListener {
+            private var initialX = 0
+            private var initialY = 0
+            private var initialTouchX = 0f
+            private var initialTouchY = 0f
+            private var isClick = true
+
+            override fun onTouch(v: View?, event: MotionEvent?): Boolean {
+                when (event?.action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        initialX = params.x
+                        initialY = params.y
+                        initialTouchX = event.rawX
+                        initialTouchY = event.rawY
+                        isClick = true
+                        return true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = (event.rawX - initialTouchX).toInt()
+                        val dy = (event.rawY - initialTouchY).toInt()
+                        if (Math.abs(dx) > 10 || Math.abs(dy) > 10) {
+                            isClick = false
+                        }
+                        params.x = initialX + dx
+                        params.y = initialY + dy
+                        windowManager.updateViewLayout(floatingView, params)
+                        return true
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        if (isClick) {
+                            // Toggle START / STOP
+                            isRunning = !isRunning
+                            RapidoAutoAcceptService.isServiceRunning = isRunning
+                            updateVisuals(isRunning, textStatus, iconState)
+                        }
+                        return true
+                    }
+                }
+                return false
+            }
+        })
+    }
+
+    private fun updateVisuals(running: Boolean, text: TextView?, icon: ImageView?) {
+        if (running) {
+            text?.text = "STOP"
+            icon?.setImageResource(R.drawable.ic_stop_red)
+        } else {
+            text?.text = "START"
+            icon?.setImageResource(R.drawable.ic_play_green)
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        if (floatingView != null) {
+            windowManager.removeView(floatingView)
+        }
+    }
+}
+
+
+// ==========================================
+// FILE: app/src/main/java/com/rapido/autoaccept/FilterPreferences.kt
+// ==========================================
+
+package com.rapido.autoaccept
+
+import android.content.Context
+import android.content.SharedPreferences
+
+class FilterPreferences(context: Context) {
+    private val prefs: SharedPreferences = context.getSharedPreferences("rapido_captain_filters", Context.MODE_PRIVATE)
+
+    fun getMinFare(): Int = prefs.getInt("min_fare", 40) // Default ₹40
+    fun setMinFare(fare: Int) = prefs.edit().putInt("min_fare", fare).apply()
+
+    fun getMaxPickupKm(): Double = prefs.getFloat("max_pickup_km", 1.0f).toDouble() // Default 1.0 km
+    fun setMaxPickupKm(km: Double) = prefs.edit().putFloat("max_pickup_km", km.toFloat()).apply()
+
+    fun getAllowShareRide(): Boolean = prefs.getBoolean("allow_share_ride", false) // Default OFF
+    fun setAllowShareRide(allow: Boolean) = prefs.edit().putBoolean("allow_share_ride", allow).apply()
+
+    fun getAutoAcceptDelayMs(): Long = prefs.getLong("auto_accept_delay_ms", 150L)
+    fun setAutoAcceptDelayMs(delay: Long) = prefs.edit().putLong("auto_accept_delay_ms", delay).apply()
+
+    fun getWakeScreenOnOrder(): Boolean = prefs.getBoolean("wake_screen_on_order", true)
+    fun setWakeScreenOnOrder(wake: Boolean) = prefs.edit().putBoolean("wake_screen_on_order", wake).apply()
+
+    fun getKeepScreenAwake(): Boolean = prefs.getBoolean("keep_screen_awake", true)
+    fun setKeepScreenAwake(awake: Boolean) = prefs.edit().putBoolean("keep_screen_awake", awake).apply()
+}
+
+
+// ==========================================
+// FILE: app/src/main/AndroidManifest.xml
+// ==========================================
+
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.rapido.autoaccept">
+
+    <!-- WAKE LOCK: Wakes phone up from sleep / turns on screen for incoming order -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    
+    <!-- DISABLE KEYGUARD: Dismisses lock screen to reveal the yellow Accept button -->
+    <uses-permission android:name="android.permission.DISABLE_KEYGUARD" />
+    
+    <!-- SYSTEM ALERT WINDOW: Shows floating Start/Stop controller over Rapido & Maps -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    
+    <!-- BATTERY OPTIMIZATION BYPASS: Prevents Android from killing the app in background -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+
+    <application
+        android:allowBackup="true"
+        android:icon="@mipmap/ic_launcher"
+        android:label="Rapido Auto-Accept Assistant"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.RapidoAutoAccept">
+
+        <!-- Accessibility Service for automated screen inspection & Accept tap -->
+        <service
+            android:name=".RapidoAutoAcceptService"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+
+        <!-- Floating Start/Stop Overlay Controller Service -->
+        <service
+            android:name=".FloatingOverlayService"
+            android:foregroundServiceType="specialUse"
+            android:exported="false" />
+
+        <activity
+            android:name=".MainActivity"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+
+
+// ==========================================
+// FILE: app/src/main/res/xml/accessibility_service_config.xml
+// ==========================================
+
+<?xml version="1.0" encoding="utf-8"?>
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:description="@string/accessibility_service_description"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeNotificationStateChanged"
+    android:packageNames="com.rapido.rider"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:notificationTimeout="50"
+    android:canRetrieveWindowContent="true"
+    android:canPerformGestures="true"
+    android:accessibilityFlags="flagDefault|flagReportViewIds|flagRetrieveInteractiveWindows" />
+

@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Rapido Auto-Accept</string>
+    <string name="accessibility_service_description">Rapido Auto-Accept Assistant inspects incoming ride popups from Rapido Captain app, wakes screen from sleep, filters by fare &amp; pickup distance, and instantly taps Accept.</string>
+</resources>

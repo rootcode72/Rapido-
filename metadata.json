@@ -1,0 +1,6 @@
+{
+  "name": "Rapido Auto-Accept",
+  "description": "Smart Auto-Accept Assistant for Rapido Captains with instant screen wake, fare/pickup distance filters, and floating overlay controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
